@@ -1,0 +1,238 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# RideX Backend — Staging stack (VPS deployment)
+#
+# Temporary home: this runs on the same Contabo VPS alongside SoaBika's own
+# app (`soabika-infra`) and Tallyno (`tallyno-staging`). The ONLY shared piece
+# is Traefik, reached through the pre-existing `edge` Docker network —
+# MariaDB, Redis, and the storage volume here are dedicated to RideX, on their
+# own isolated `ridex_network`, never reachable from SoaBika's or Tallyno's
+# containers or from the internet. mem_limit/cpus are capped on every service
+# so a runaway migration, upload, or queue spike cannot starve other apps on
+# the box. Moving RideX to its own VPS later only requires dropping the `edge`
+# network/labels and pointing DNS at the new host.
+#
+# Isolation from existing stacks on this VPS:
+#   - Dedicated network: `ridex_network` (bridge)
+#   - Redis: no published port, password enforced (`noeviction`)
+#   - MariaDB: loopback only (`127.0.0.1:3307:3306` — avoids host 3306 and
+#     Tallyno's 5433) for SSH tunnel maintenance
+#   - API: no published port — Traefik reaches `ridex_api:80` on `edge`
+#   - Dedicated volumes: `ridex_db_data`, `ridex_redis_data`, `ridex_storage`
+#
+# Usage on the VPS:
+#   cp .env.staging.example .env.staging   # fill secrets & API_DOMAIN
+#   docker compose -f docker-compose.staging.yml --env-file .env.staging up -d --build
+#   docker compose -f docker-compose.staging.yml logs -f api worker
+#   docker compose -f docker-compose.staging.yml down          # keep volumes
+#   docker compose -f docker-compose.staging.yml down -v       # destroy volumes
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: ridex-staging
+
+x-build: &app-build
+  context: .
+  dockerfile: Dockerfile
+  target: production
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-app-env: &app-env
+  APP_ENV: ${APP_ENV:-production}
+  APP_KEY: ${APP_KEY:?set APP_KEY in .env.staging}
+  APP_URL: https://${API_DOMAIN:?set API_DOMAIN in .env.staging}
+  TRUSTED_PROXIES: ${TRUSTED_PROXIES:-*}
+  SESSION_SECURE_COOKIE: ${SESSION_SECURE_COOKIE:-true}
+  LOG_CHANNEL: stack
+  LOG_STACK: stderr,daily
+  # Use Docker service names, never localhost.
+  DB_CONNECTION: mariadb
+  DB_HOST: mariadb
+  DB_PORT: "3306"
+  DB_DATABASE: ${DB_NAME:?set DB_NAME in .env.staging}
+  DB_USERNAME: ${DB_USER:?set DB_USER in .env.staging}
+  DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env.staging}
+  REDIS_CLIENT: phpredis
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env.staging}
+  QUEUE_CONNECTION: redis
+  CACHE_STORE: redis
+  SESSION_DRIVER: database
+
+services:
+  # ── MariaDB ─────────────────────────────────────────────────────────────────
+  mariadb:
+    image: mariadb:11.4
+    container_name: ridex_db
+    restart: unless-stopped
+    ports:
+      # Published on the host loopback only (SSH tunnel for maintenance).
+      - "127.0.0.1:3307:3306"
+    environment:
+      MARIADB_DATABASE: ${DB_NAME:?set DB_NAME in .env.staging}
+      MARIADB_USER: ${DB_USER:?set DB_USER in .env.staging}
+      MARIADB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env.staging}
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?set DB_ROOT_PASSWORD in .env.staging}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --innodb-buffer-pool-size=128M
+      - --max-connections=60
+    volumes:
+      - ridex_db_data:/var/lib/mysql
+    networks:
+      - ridex_network
+    healthcheck:
+      test: ["CMD-SHELL", "mariadb-admin ping -h 127.0.0.1 -u\"$$MARIADB_USER\" -p\"$$MARIADB_PASSWORD\" || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 384m
+    cpus: 0.3
+    logging: *default-logging
+
+  # ── Redis ───────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: ridex_redis
+    restart: unless-stopped
+    # No ports: → same isolation as mariadb above.
+    # noeviction: Laravel queue jobs live here, silently evicting a dispatch
+    # or notification job is worse than rejecting new writes once full.
+    command: >
+      redis-server
+      --save 60 1
+      --loglevel warning
+      --requirepass ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env.staging}
+      --maxmemory 128mb
+      --maxmemory-policy noeviction
+    volumes:
+      - ridex_redis_data:/data
+    networks:
+      - ridex_network
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    mem_limit: 160m
+    cpus: 0.15
+    logging: *default-logging
+
+  # ── API & Admin Panel (Laravel: Nginx + PHP-FPM) ────────────────────────────
+  api:
+    build: *app-build
+    image: ridex-backend:staging
+    container_name: ridex_api
+    restart: unless-stopped
+    env_file:
+      - .env.staging
+    environment:
+      <<: *app-env
+    volumes:
+      - ridex_storage:/var/www/html/storage
+    # No ports: published — Traefik reaches this container directly on `edge`.
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - edge
+      - ridex_network
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: edge
+      traefik.http.routers.ridex-api-staging.rule: Host(`${API_DOMAIN}`)
+      traefik.http.routers.ridex-api-staging.entrypoints: websecure
+      traefik.http.routers.ridex-api-staging.tls.certresolver: letsencrypt
+      traefik.http.routers.ridex-api-staging.middlewares: security-headers@file,rate-limit@file
+      traefik.http.services.ridex-api-staging.loadbalancer.server.port: "80"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1/up"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 45s
+    mem_limit: 384m
+    cpus: 0.4
+    logging: *default-logging
+
+  # ── Queue Worker (dispatch, notifications, default) ─────────────────────────
+  worker:
+    build: *app-build
+    image: ridex-backend:staging
+    container_name: ridex_worker
+    restart: unless-stopped
+    command:
+      - php
+      - artisan
+      - queue:work
+      - --queue=dispatch,notifications,default
+      - --sleep=1
+      - --tries=3
+      - --max-time=3600
+    env_file:
+      - .env.staging
+    environment:
+      <<: *app-env
+    volumes:
+      - ridex_storage:/var/www/html/storage
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - ridex_network
+    mem_limit: 256m
+    cpus: 0.25
+    logging: *default-logging
+
+  # ── Scheduler (cron equivalent every minute) ────────────────────────────────
+  scheduler:
+    build: *app-build
+    image: ridex-backend:staging
+    container_name: ridex_scheduler
+    restart: unless-stopped
+    command:
+      - php
+      - artisan
+      - schedule:work
+    env_file:
+      - .env.staging
+    environment:
+      <<: *app-env
+    volumes:
+      - ridex_storage:/var/www/html/storage
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - ridex_network
+    mem_limit: 128m
+    cpus: 0.1
+    logging: *default-logging
+
+# ── Networks ──────────────────────────────────────────────────────────────────
+# ridex_network: bridge network scoped to this stack only. Other stacks on
+# the VPS (SoaBika, Tallyno) cannot reach ridex_db or ridex_redis.
+# edge: NOT created by this file — it must already exist on the host and have
+# Traefik watching it. Only `api` joins it, so MariaDB/Redis are never reachable
+# from the public internet or sibling stacks.
+networks:
+  ridex_network:
+    driver: bridge
+    name: ridex_network
+  edge:
+    external: true
+    name: edge
+
+volumes:
+  ridex_db_data:
+  ridex_redis_data:
+  ridex_storage:
