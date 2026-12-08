@@ -79,9 +79,13 @@ COPY config/ ./config/
 COPY database/ ./database/
 COPY routes/ ./routes/
 
-RUN mkdir -p bootstrap/cache \
-    && composer dump-autoload --no-dev --optimize --no-interaction \
-    && php artisan package:discover --ansi --no-interaction
+RUN mkdir -p \
+        bootstrap/cache \
+        storage/framework/cache/data \
+        storage/framework/sessions \
+        storage/framework/views \
+        storage/logs \
+    && composer dump-autoload --no-dev --optimize --no-interaction
 
 # ── 3. Frontend assets (Vite + Tailwind v4) ───────────────────────────────────
 FROM node:22-alpine AS assets
